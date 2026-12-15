@@ -273,33 +273,102 @@ The following scripts are part of the repository but are not part of the main pi
 | `utils/merge_training_datasets.py` | Merges two existing train/val/test dataset directories into one, prefixing filenames to avoid collisions. Useful when combining data from multiple geographic areas. |
 | `unet/calculate_mask_proportion.py` | Samples a percentage of mask chips and reports the mean proportion of boundary pixels. Use the result to determine a sensible `--pos-weight` for `train.py`. |
 | `unet/delete_dataset_chips.py` | Deletes chips listed in `chips_ignore.csv` from an existing dataset directory. An alternative to re-running `split_dataset_train_test.py` after filtering. |
-| `unet/parcel_review.py` | Scores and ranks every parcel from the TP/FP/FN lines of `line_evaluate.py`, for review. Not run by `run_pipeline.py`; see below. |
+| `unet/parcel_review.py` | Puts every parcel in a review category from the predicted lines, OS NGD and the hard features, alongside the Land Mapping Team's OS change detection flags. Not run by `run_pipeline.py`; see below. |
 
 ### Parcel review list
-The line evaluation gives TP/FP/FN line segments, but the GIS team reviews parcels. `parcel_review.py` scores every parcel from the Step 8 output and ranks it by how far its mapped boundaries disagree with the predicted lines. Run it on an evaluation at the report buffer. It is an exploratory tool, not part of `run_pipeline.py`.
+The Land Mapping Team's change detection tool compares the land parcels with OS NGD boundaries, and flags a parcel if any OS line falls inside it or any part of its outline has no OS line near it (`docs/os_change_detection_plan.md`). That flags a large share of parcels, many of them for boundaries that are not visible on current photography. `parcel_review.py` adds the boundary lines predicted from the aerial photograph. For each parcel it:
+- reproduces the OS tool's flag, so the output reads against the list the team already works from;
+- puts the parcel in a review category, from the predicted lines checked against OS and the hard features;
+- writes the lines behind the category and behind the OS tool's flag, so a reviewer can see why.
+
+It is not run by `run_pipeline.py`. Run it after Step 8, on the line evaluation at the report buffer (8 m).
+
+#### Inputs
+- The TP/FP/FN lines from Step 8 (`<prediction>_result_compare.gpkg`), the parcels and the prediction mask used to make them.
+- A folder of OS NGD extracts for the area, the same layers the OS tool uses: `str_fts_fieldboundary`, `str_fts_structureline`, `trn_fts_roadtrackorpath`, `wtr_fts_water`, `bld_fts_building`, `str_fts_structure`. Each is read from `<folder>/<name>/<name>.gpkg` or `<folder>/<name>.gpkg`.
+- Optional, recommended: the LPIS hard features (`--hard-features`). A line along one is already mapped in LPIS, so it counts towards no category.
 
 ```bash
-python unet/parcel_review.py --line-comparison outputs/predictions/<run>/<prediction>_result_compare.gpkg --parcels inputs/gretna_parcels.gpkg --prediction-mask inputs/gretna_prediction_mask.gpkg --buffer-dist 8
+python unet/parcel_review.py \
+  --line-comparison outputs/predictions/<run>/<prediction>_result_compare.gpkg \
+  --parcels inputs/elgin_parcels.gpkg --prediction-mask inputs/elgin_prediction_mask.gpkg --buffer-dist 8 \
+  --os-dir inputs/os --hard-features inputs/master_dataset_parcels_old/Hard_features_20260126.shp \
+  --output-gpkg outputs/predictions/<review_name>/elgin_parcel_review.gpkg --summary-json outputs/predictions/<review_name>/elgin_parcel_review.json
 ```
 
-`--buffer-dist` must be the buffer the line evaluation used. The output, `<prediction>_parcel_review.gpkg` (layer `parcel_review`), has every parcel with its original attributes plus:
+`--buffer-dist` must be the buffer the line evaluation used. Parcels are scored only if at least 90% of their area is inside the prediction mask (`--min-mask-frac`) and they are 50 ha or less (`--max-parcel-area`). Others are kept in the output with an empty category. The script will not replace an output that has anything in `review_status` or `review_notes`.
+
+#### Review categories
+Each piece of predicted line, and each piece of parcel edge with no predicted line, is checked against OS: it is "in OS" if an OS field boundary or structure line, or the edge of an OS road, track, water, building or structure polygon, is within 8 m. Lines inside the parcel count only more than 8 m from its edge.
+
+| Category | Rule |
+|---|---|
+| A. New boundary | Over 50 m of line inside the parcel is predicted from the aerial photograph and is in OS |
+| B. Boundary gone | Over 25% of the parcel edge is neither predicted from the aerial photograph, nor in OS |
+| D. New boundary, aerial photograph prediction only | Over 50 m of line inside the parcel is predicted from the aerial photograph but is not in OS. Low confidence: often a drain, track, wet ground or a line just inside the edge |
+| C. OS tool flag not supported by model prediction | The OS change detection tool flags the parcel, but the prediction shows no new boundary over 50 m and no missing edge over 25% |
+
+The first that applies, in the order A, B, D, C, is the parcel's category. `rank` follows that order, strongest first within each category: A, B and D by their own measure, C by the length of OS line or share of outline behind the OS tool's flag. Parcels with no category are ranked last. The 50 m and 25% are `--interior-m-flag` and `--missed-frac-flag`; they have not been calibrated against parcels known to have changed.
+
+#### Output
+One GeoPackage with three layers. `parcel_review` has every parcel with its original attributes plus:
 
 | Column | Meaning |
 |---|---|
-| `rank` | Review order, 1 first. Empty for parcels that are not scored |
-| `score` | `max(missed_frac / 0.25, interior_m / 50)`. Above 1 is flagged |
-| `flag` | `score` above 1 |
-| `main_signal` | Which signal gives the score: `missed edge` or `interior lines` |
-| `missed_edge_m`, `missed_frac` | Length and share of the parcel boundary that is FN: no predicted line within the buffer |
-| `offset_edge_m` | Part of the missed edge with an FP line within 30 m (`--offset-dist`): a likely moved or mis-mapped boundary. Reported, not scored |
-| `interior_m` | FP line inside the parcel, more than the buffer from its boundary: a possible new boundary |
-| `edge_m`, `area_ha`, `mask_frac` | Boundary length, area, and share of the area inside the prediction mask |
-| `scope` | `in scope`, `outside mask` (under 90% inside the mask, `--min-mask-frac`) or `too large` (over 50 ha, `--max-parcel-area`) |
-| `review_status`, `review_notes` | Empty, for the reviewer to fill in, e.g. `changed`, `not changed` or `not sure` |
+| `rank` | Review order, 1 first. Empty for parcels not scored |
+| `category`, `category_description` | Review category (A, B, C, D or empty) and its rule |
+| `signals` | Every one of A, B and D that applies, e.g. `A, D` |
+| `os_tool_flag` | The OS tool would flag the parcel: `os_step1` or `os_step2` |
+| `os_step1` | An OS line, of any length, inside the parcel more than 8 m from its edge (possible split) |
+| `os_step2` | Part of the parcel outline more than 8 m from any OS line (possible change or merge). Outline on the prediction mask's edge is left out: the parcels were clipped to the photography there, so it is a cut, not a boundary |
+| `os_step1_m`, `os_step2_m` | Length of OS line behind Step 1 (a field boundary and structure line on the same spot count once), and of parcel outline behind Step 2 |
+| `new_line_os_m` | Line inside the parcel, predicted and in OS (category A) |
+| `edge_gone_m`, `edge_gone_frac` | Length and share of the parcel edge neither predicted nor in OS (category B) |
+| `new_line_photo_m` | Line inside the parcel, predicted but not in OS (category D) |
+| `edge_m`, `area_ha`, `mask_frac`, `scope` | Boundary length, area, share inside the prediction mask; `in scope`, `outside mask` or `too large` |
+| `review_status`, `review_notes` | Empty, for the reviewer |
 
-In QGIS, sort the attribute table by `rank` and show the TP/FP/FN layer on top of the imagery to see the lines behind each score.
+`review_lines` has the pieces of line behind the categories, each with a `meaning`:
 
-The score is a ranking, not a probability of change: it has not been calibrated against parcels known to have changed. A review of the top-ranked parcels and a random sample of the rest, recorded in `review_status`, would give the data to calibrate it. Most flags on woodland, moorland and rough grazing are noise: boundaries that cannot be seen from the air, or tracks and rides drawn as lines. There is no land-use filter yet.
+| `meaning` | Counts towards |
+|---|---|
+| `extra line: predicted, in OS` | A |
+| `parcel edge: not predicted, not in OS` | B |
+| `extra line: predicted, not in OS` | D |
+| `parcel edge: not predicted, in OS` | None: OS still has the boundary |
+| `extra line: predicted, LPIS hard feature`, `parcel edge: not predicted, LPIS hard feature` | None: already mapped in LPIS |
+
+`category` on a piece is the category it counts towards. It is empty for pieces that count towards none, and for pieces that are not on a scored parcel's edge or inside one (`counted` false). A piece can count towards a category without its parcel reaching the threshold. `os_description` gives the OS type (Other, Hedge, Road, ...) where OS has the line.
+
+`os_tool_lines` has the lines behind the OS tool's flag, for each flagged parcel. Use it to check category C:
+- `Step 1: OS line inside the parcel`: the part of an OS line more than 8 m inside the parcel, with its `os_description`;
+- `Step 2: parcel edge away from any OS line`: the stretches of parcel outline with no OS line within 8 m.
+
+Each piece has the `rank` and `category` of its parcel, and its `length_m`. A shared edge appears once for each parcel.
+
+To review in QGIS:
+1. Put the photography underneath.
+2. Add `parcel_review` and filter it on a category, e.g. `"category" = 'A'`. Sort the attribute table by `rank`.
+3. Add `review_lines` and style it by `category`.
+4. For category C, add `os_tool_lines` filtered on `"category" = 'C'` and style it by `step`.
+5. Record the outcome in `review_status`.
+
+Options for later work:
+- `--woodland` takes a woodland polygon layer, such as a predicted one. Lines and edges inside it (trees on both sides) then count towards no category, since trees hide boundaries. It is off by default: no reliable woodland map is available yet.
+- `--detail` adds analysis columns: the predictions-only score and flag (below), and the missed edge and inside line split by what lies along them.
+
+The OS tool flag is a reproduction of the tool's Part 1 from its code. It has not yet been checked against a run of the ArcGIS tool.
+
+#### Without OS data
+Without `--os-dir`, each parcel is scored from the predicted lines alone, with no categories or `review_lines`. The columns are:
+- `score`: `max(missed_frac / 0.25, interior_m / 50)`, flagged when above 1;
+- `flag`, `main_signal`;
+- `missed_edge_m`, `missed_frac`: the parcel edge with no predicted line within the buffer;
+- `offset_edge_m`: the part of the missed edge with a predicted line within 30 m, likely moved;
+- `interior_m`: predicted line inside the parcel, more than the buffer from its edge;
+- `rank`, plus the shared columns above.
+
+Most of these flags come from boundaries that can't be seen from the air, or from tracks and drains drawn as lines. So this list is much noisier than the categories.
 
 # Running full pipeline
 A Python wrapper script, `run_pipeline.py`, runs the entire pipeline described above: Steps 0–10 including the iterative predict - local training filter - retrain. Configuration is read from a YAML file so you can adjust parameters without editing the script.
