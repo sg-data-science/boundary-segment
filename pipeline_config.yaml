@@ -26,6 +26,19 @@ data:
   # empty or not found
   national_parcels_dataset: "master_dataset_parcels/shp_20261103.shp"
 
+  # folder of OS NGD extracts for the parcel review (the last step): the layers
+  # str_fts_fieldboundary, str_fts_structureline, trn_fts_roadtrackorpath,
+  # wtr_fts_water, bld_fts_building and str_fts_structure, each as
+  # <name>/<name>.gpkg or <name>.gpkg. They can cover a wider area than this one:
+  # only the part near the prediction mask and the parcels is read. The run adds a
+  # spatial index to any layer without one, which takes a while once for a national
+  # extract. Leave empty to run the parcel review from the predictions alone
+  os_dir: ""
+
+  # LPIS hard features (roads, water, buildings). Lines along them are already
+  # mapped in LPIS, so the parcel review ignores them. Only used with os_dir
+  hard_features: "master_dataset_parcels_old/Hard_features_20260126.shp"
+
 models:
   # the pre-trained base model to use for initial predictions and fine-tuning
   base_model: "models/20260621_200226_boundary_base_unetplusplus.pth"

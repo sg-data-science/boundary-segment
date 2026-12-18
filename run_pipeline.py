@@ -7,8 +7,8 @@ Reads configuration from a YAML file and executes the underlying tools.
 Each run writes its outputs to outputs/predictions/<run_id>/, where run_id is
 <timestamp>_<area>. That folder is kept by the cleanup step and holds what is
 needed to compare runs or to rebuild the area's training set later: both
-predictions, their evaluations, a copy of the config, the chip ignore list and
-chip metrics, the training loss plot and a summary.json.
+predictions, their evaluations, the parcel review list, a copy of the config, the
+chip ignore list and chip metrics, the training loss plot and a summary.json.
 """
 
 import argparse
@@ -39,6 +39,17 @@ logger = logging.getLogger(__name__)
 # run every script with the interpreter running this wrapper, so conda / venv
 # environments do not pick up a different Python
 PYTHON = sys.executable
+
+# the OS NGD layers unet/parcel_review.py reads from data.os_dir, each as
+# <os_dir>/<name>/<name>.gpkg or <os_dir>/<name>.gpkg; keep in step with that script
+OS_LAYERS = (
+    "str_fts_fieldboundary",
+    "str_fts_structureline",
+    "trn_fts_roadtrackorpath",
+    "wtr_fts_water",
+    "bld_fts_building",
+    "str_fts_structure",
+)
 
 # each delete on the mounted data drive waits on a round trip, so deleting in
 # parallel is several times quicker than shutil.rmtree
@@ -147,6 +158,34 @@ def check_parcel_inputs(parcels_gpkg, prediction_mask, national_parcels) -> list
     return missing
 
 
+def check_review_inputs(os_dir, hard_features):
+    """Check the parcel review's OS inputs before the run starts, so a bad path
+    does not stop the pipeline after training.
+
+    Returns:
+        The hard features to use: None without OS data, as they only apply with it.
+    """
+    if os_dir is None:
+        logger.info("No data.os_dir: the parcel review will use the predictions only.")
+        return None
+    if not os_dir.is_dir():
+        logger.error(f"data.os_dir is not a folder: {os_dir}")
+        sys.exit(1)
+    missing = [
+        name
+        for name in OS_LAYERS
+        if not (os_dir / name / f"{name}.gpkg").exists()
+        and not (os_dir / f"{name}.gpkg").exists()
+    ]
+    if missing:
+        logger.error(f"OS layers not found in {os_dir}: {', '.join(missing)}")
+        sys.exit(1)
+    if hard_features is not None and not hard_features.exists():
+        logger.error(f"data.hard_features not found: {hard_features}")
+        sys.exit(1)
+    return hard_features
+
+
 def evaluate_command(
     pred_gpkg,
     parcels_gpkg,
@@ -208,6 +247,12 @@ def main():
     national_parcels = base_input / national_val if national_val else None
     aerial_extent_gpkg = base_input / f"{area_name}_aerial_extent.gpkg"
 
+    # OS NGD for the parcel review; without it the review uses the predictions only
+    os_val = config["data"].get("os_dir")
+    os_dir = base_input / os_val if os_val else None
+    hard_val = config["data"].get("hard_features")
+    hard_features = base_input / hard_val if hard_val else None
+
     # Intermediate paths derived from the README directory structure
     tiff_crs_dir = raw_img_dir / "tiff_with_crs"
     vrt_path = tiff_crs_dir / "apgb_imgs.vrt"
@@ -245,12 +290,15 @@ def main():
     filter_metrics_json = run_dir / "metrics_base_filter.json"
     base_metrics_json = run_dir / "metrics_base.json"
     final_metrics_json = run_dir / "metrics_fine_tuned.json"
+    parcel_review_gpkg = run_dir / f"{run_id}_parcel_review.gpkg"
+    parcel_review_json = run_dir / "parcel_review.json"
 
     # check the parcel inputs before anything is written, so a bad config does
     # not leave an empty run folder behind
     parcels_to_create = check_parcel_inputs(
         parcels_gpkg, prediction_mask, national_parcels
     )
+    hard_features = check_review_inputs(os_dir, hard_features)
 
     run_dir.mkdir(parents=True, exist_ok=False)
     shutil.copy(args.config, run_dir / "pipeline_config.yaml")
@@ -293,6 +341,14 @@ def main():
         logger.info(
             "Parcels and prediction mask already exist, skipping pre-processing"
         )
+
+    # Step 0b: spatial index for the OS data, which the parcel review (Step 12)
+    # reads only near this area. Done here, not before Step 12, so a file that
+    # cannot be indexed stops the run before training. Each layer is indexed
+    # once and kept indexed, so later runs skip this
+    if os_dir:
+        cmd_step0b = [PYTHON, "utils/add_spatial_index.py", os_dir]
+        run_command(cmd_step0b, "Step 0b: Spatial Index for OS Data")
 
     # ==========================================
     # Stage 1: Data Preparation (Steps 1–4)
@@ -581,7 +637,37 @@ def main():
     require_output(final_metrics_json, step)
 
     # ==========================================
-    # Stage 5: Run summary
+    # Stage 5: Parcel review list
+
+    # Step 12: rank the parcels for review from the final lines at the report
+    # buffer, with the OS tool's flags and review categories when OS data is set
+    step = "Step 12: Parcel Review" + ("" if os_dir else " (predictions only)")
+    cmd_step12 = [
+        PYTHON,
+        "unet/parcel_review.py",
+        "--line-comparison",
+        final_eval_gpkg,
+        "--parcels",
+        parcels_gpkg,
+        "--buffer-dist",
+        report_buffer,
+        "--output-gpkg",
+        parcel_review_gpkg,
+        "--summary-json",
+        parcel_review_json,
+    ]
+    if prediction_mask:
+        cmd_step12.extend(["--prediction-mask", prediction_mask])
+    if os_dir:
+        cmd_step12.extend(["--os-dir", os_dir])
+    if hard_features:
+        cmd_step12.extend(["--hard-features", hard_features])
+    run_command(cmd_step12, step)
+    require_output(parcel_review_json, step)
+    logger.info(f"Parcel review list: {parcel_review_gpkg}")
+
+    # ==========================================
+    # Stage 6: Run summary
 
     summary = {
         "run_id": run_id,
@@ -599,6 +685,8 @@ def main():
                 str(national_parcels) if national_parcels else None
             ),
             "created_by_preprocessing": [str(p) for p in parcels_to_create],
+            "os_dir": str(os_dir) if os_dir else None,
+            "hard_features": str(hard_features) if hard_features else None,
         },
         "models": {
             "base": str(base_model_path),
@@ -615,6 +703,7 @@ def main():
             "fine_tuned_in_sample": json.loads(final_metrics_json.read_text()),
             "base_at_filter_buffer": json.loads(filter_metrics_json.read_text()),
         },
+        "parcel_review": json.loads(parcel_review_json.read_text()),
     }
     summary_path = run_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2))
@@ -628,7 +717,7 @@ def main():
     logger.info(f"Run summary: {summary_path}")
 
     # ==========================================
-    # Stage 6: Cleanup
+    # Stage 7: Cleanup
 
     if not config["pipeline_settings"].get("preserve_intermediate_files", True):
         logger.info("Cleaning up intermediate files...")
