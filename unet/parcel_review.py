@@ -2,8 +2,7 @@
 
 Reads the TP/FP/FN lines written by line_evaluate.py, so the parcel signals add up
 to the same lengths as the run's metrics, and a reviewer sees the lines behind each
-score. One row per parcel, with two signals from the method review
-(docs/method_review.md 3.1):
+score. One row per parcel, with two signals:
 - missed edge: the length and share of the parcel boundary that is FN;
 - interior lines: the length of FP line inside the parcel, more than --buffer-dist
   from its boundary.
@@ -17,31 +16,31 @@ The score is max(missed_frac / --missed-frac-flag, interior_m / --interior-m-fla
 and a parcel is flagged when it is above 1. It is a ranking, not a probability: it has
 not been calibrated against parcels known to have changed.
 
-Review categories (docs/os_change_detection_plan.md). With --os-dir, the folder of
+Review categories. With --os-dir, the folder of
 OS NGD extracts used by the Land Mapping Team's change detection tool, each parcel
 also gets:
 - the OS tool's own Part 1 flags, so the review reads against the list the team
   already works from: os_step1 (an OS line inside the parcel, more than
   --buffer-dist from its edge), os_step2 (part of its outline more than
   --buffer-dist from any OS line) and os_tool_flag (either), with the length
-  behind each step (os_step1_m, os_step2_m) and the lines themselves in a third
-  layer, os_tool_lines;
+  behind each step (os_step1_m, os_step2_m) and the lines themselves in two more
+  layers, os_lines_inside_parcels (Step 1) and parcel_edges_no_os_line (Step 2);
 - a category from the lines predicted from the aerial photograph and whether OS
   has a line there, using the two thresholds above:
   A. new boundary: over --interior-m-flag of predicted line inside the parcel is
      in OS;
   B. boundary gone: over --missed-frac-flag of the parcel edge is neither
      predicted nor in OS;
-  D. new boundary, aerial photograph prediction only: over --interior-m-flag of
+  C. new boundary, aerial photograph prediction only: over --interior-m-flag of
      predicted line inside the parcel is not in OS. Low confidence;
-  C. OS tool flag not supported by model prediction: the OS tool flags the parcel
-     and none of A, B or D applies.
+  D. OS tool flag not supported by model prediction: the OS tool flags the parcel
+     and none of A, B or C applies.
 A piece of line is in OS when an OS field boundary or structure line, or the edge
 of an OS road, track, water, building or structure polygon, is within
 --buffer-dist of it. A piece along an LPIS hard feature is already mapped in LPIS
 and counts towards no category. With --woodland, neither does a piece in woodland
 (trees on both sides). The rank follows the categories in the
-order A, B, D, C. A second layer, review_lines, has the labelled pieces with their
+order A, B, C, D. A second layer, review_lines, has the labelled pieces with their
 meaning, so a reviewer can see what puts a parcel in its category.
 """
 
@@ -110,10 +109,10 @@ CATEGORIES = {
     "aerial photograph and is in OS",
     "B": "Boundary gone: over {frac} of the parcel edge is neither predicted from "
     "the aerial photograph, nor in OS",
-    "D": "New boundary, aerial photograph prediction only: over {m} m of line inside "
+    "C": "New boundary, aerial photograph prediction only: over {m} m of line inside "
     "the parcel is predicted from the aerial photograph but is not in OS. Low "
     "confidence: often a drain, track, wet ground or a line just inside the edge",
-    "C": "OS tool flag not supported by model prediction: the OS change detection "
+    "D": "OS tool flag not supported by model prediction: the OS change detection "
     "tool flags this "
     "parcel, but the prediction from the aerial photograph shows no new boundary "
     "over {m} m and no missing edge over {frac}",
@@ -131,7 +130,7 @@ LINE_MEANINGS = {
     ("FP", OS_FEATURE): ("extra line: predicted, in OS", "A"),
     ("FP", HARD_FEATURE): ("extra line: predicted, LPIS hard feature", ""),
     ("FP", WOODLAND): ("extra line: predicted, in woodland", ""),
-    ("FP", NOTHING): ("extra line: predicted, not in OS", "D"),
+    ("FP", NOTHING): ("extra line: predicted, not in OS", "C"),
 }
 # OS NGD layers read from --os-dir, as <dir>/<name>/<name>.gpkg or <dir>/<name>.gpkg
 OS_LINE_LAYERS = ("str_fts_fieldboundary", "str_fts_structureline")
@@ -148,11 +147,18 @@ OS_TOOL_CHUNK = 1000
 # metres; parcel outline this close to the prediction mask's edge is where the
 # parcels were clipped to the photography, and is left out of the OS tool's Step 2
 CLIP_TOLERANCE = 1.0
-# the os_tool_lines layer: what each piece is
+# the OS tool's pieces of line: what each piece is, and the layer it is written to
 OS_STEP1 = "Step 1: OS line inside the parcel"
 OS_STEP2 = "Step 2: parcel edge away from any OS line"
+OS_TOOL_LAYERS = {
+    OS_STEP1: "os_lines_inside_parcels",
+    OS_STEP2: "parcel_edges_no_os_line",
+}
 # metres between the points that label the lines
 LABEL_STEP = 2.0
+# metres; the reference layers are read within this distance of the prediction
+# mask and of the parcels in scope, so a national extract can be used as is
+REFERENCE_MARGIN = 100.0
 
 
 def parse_arguments(args=None):
@@ -241,8 +247,9 @@ def parse_arguments(args=None):
         "Mapping Team's change detection tool: "
         + ", ".join(OS_LINE_LAYERS + OS_POLYGON_LAYERS)
         + ". Each is read from "
-        "<dir>/<name>/<name>.gpkg or <dir>/<name>.gpkg. With it, every parcel gets the "
-        "OS tool's flags and a review category (A to D).",
+        "<dir>/<name>/<name>.gpkg or <dir>/<name>.gpkg. They can cover a wider area: "
+        "only features near the prediction mask and the parcels in scope are read. "
+        "With it, every parcel gets the OS tool's flags and a review category (A to D).",
     )
     parser.add_argument(
         "--hard-features",
@@ -730,9 +737,9 @@ def category_descriptions(args):
 def assign_categories(out, in_scope, args):
     """Review category per in-scope parcel (CATEGORIES), from the labelled
     signals and the OS tool's flags. The first that applies, in the order A, B,
-    D, C, is the category; `signals` lists every one of A, B and D that applies.
-    category_score orders the parcels within a category: A, B and D by their own
-    signal, C by the OS tool's Step 1 or Step 2 evidence, and parcels with no
+    C, D, is the category; `signals` lists every one of A, B and C that applies.
+    category_score orders the parcels within a category: A, B and C by their own
+    signal, D by the OS tool's Step 1 or Step 2 evidence, and parcels with no
     category by their strongest signal.
     """
     edge = out["edge_m"]
@@ -748,16 +755,16 @@ def assign_categories(out, in_scope, args):
     parts = {
         "A": out["new_line_os_m"] / args.interior_m_flag,
         "B": out["edge_gone_frac"] / args.missed_frac_flag,
-        "D": out["new_line_photo_m"] / args.interior_m_flag,
+        "C": out["new_line_photo_m"] / args.interior_m_flag,
     }
     hits = {k: in_scope & (v > 1.0).to_numpy() for k, v in parts.items()}
-    strongest = np.fmax(np.fmax(parts["A"], parts["B"]), parts["D"])
+    strongest = np.fmax(np.fmax(parts["A"], parts["B"]), parts["C"])
     os_flag = out["os_tool_flag"].fillna(False).to_numpy(dtype=bool)
-    hits["C"] = in_scope & os_flag & ~(hits["A"] | hits["B"] | hits["D"])
-    # C is ranked by the evidence behind the OS tool's flag, on the scales of A
+    hits["D"] = in_scope & os_flag & ~(hits["A"] | hits["B"] | hits["C"])
+    # D is ranked by the evidence behind the OS tool's flag, on the scales of A
     # and B: OS line inside the parcel, and share of the outline away from OS lines
     step2_frac = (out["os_step2_m"] / edge).where(edge > 0, 0.0)
-    parts["C"] = np.fmax(
+    parts["D"] = np.fmax(
         out["os_step1_m"] / args.interior_m_flag, step2_frac / args.missed_frac_flag
     )
 
@@ -772,7 +779,7 @@ def assign_categories(out, in_scope, args):
     out["category_description"] = (
         out["category"].map(category_descriptions(args)).fillna("")
     )
-    letters = np.array(["A", "B", "D"])
+    letters = np.array(["A", "B", "C"])
     hit_matrix = np.column_stack([hits[k] for k in letters])
     out["signals"] = [", ".join(letters[row]) for row in hit_matrix]
 
@@ -803,7 +810,27 @@ def parcel_signals(parcel, lines, buffer_dist, offset_dist):
     return edge_m, missed_m, offset_m, interior_m
 
 
-def score_parcels(parcels, lines, args, refs=None):
+def parcel_scope(parcels, args):
+    """Area, share inside the prediction mask and scope of each parcel.
+
+    A parcel is in scope, and scored, when at least --min-mask-frac of it is inside
+    the mask and it is no larger than --max-parcel-area.
+    """
+    geoms = parcels.geometry.values.to_numpy()
+    area = shapely.area(geoms)
+    scope = pd.DataFrame(
+        {"area_ha": area / 1e4, "mask_frac": 1.0, "scope": IN_SCOPE},
+        index=parcels.index,
+    )
+    if args.mask_geom is not None:
+        scope["mask_frac"] = mask_fractions(geoms, args.mask_geom)
+    scope.loc[scope["mask_frac"] < args.min_mask_frac, "scope"] = OUTSIDE_MASK
+    too_large = (scope["scope"] == IN_SCOPE) & (area > args.max_parcel_area)
+    scope.loc[too_large, "scope"] = TOO_LARGE
+    return scope
+
+
+def score_parcels(parcels, scope, lines, args, refs=None):
     """Add the scope, signal, score and rank columns to a copy of the parcels.
 
     With reference layers (`refs`), also split the signals by what lies near the
@@ -814,16 +841,7 @@ def score_parcels(parcels, lines, args, refs=None):
     """
     out = parcels.copy()
     geoms = out.geometry.values.to_numpy()
-    area = shapely.area(geoms)
-    out["area_ha"] = area / 1e4
-    out["mask_frac"] = 1.0
-    if args.mask_geom is not None:
-        out["mask_frac"] = mask_fractions(geoms, args.mask_geom)
-    out["scope"] = IN_SCOPE
-    out.loc[out["mask_frac"] < args.min_mask_frac, "scope"] = OUTSIDE_MASK
-    out.loc[(out["scope"] == IN_SCOPE) & (area > args.max_parcel_area), "scope"] = (
-        TOO_LARGE
-    )
+    out[list(scope.columns)] = scope
     in_scope = (out["scope"] == IN_SCOPE).to_numpy()
 
     rows = [
@@ -1016,7 +1034,8 @@ def category_summary(in_scope, args):
 
 
 def read_reference(path, crs, extent):
-    """Read a reference layer within the extent, in the parcels' CRS.
+    """Read the features of a reference layer that intersect the extent (a
+    GeoSeries), in the parcels' CRS.
 
     OS NGD GeoPackages hold extra non-spatial layers, so the layer named after the
     file is read when there is one.
@@ -1025,7 +1044,7 @@ def read_reference(path, crs, extent):
         raise FileNotFoundError(f"Not found: {path}")
     layers = pyogrio.list_layers(path)[:, 0]
     layer = path.stem if path.stem in layers else None
-    gdf = gpd.read_file(path, layer=layer, bbox=extent)
+    gdf = gpd.read_file(path, layer=layer, mask=extent)
     if gdf.crs is None:
         raise ValueError(f"{path} has no CRS.")
     gdf = gdf.to_crs(crs)
@@ -1042,9 +1061,31 @@ def find_os_layer(os_dir, name):
     return None
 
 
-def load_references(args, parcels):
+def reference_extent(parcels, scope, args):
+    """Where to read the reference layers: the prediction mask and the parcels in
+    scope, buffered by REFERENCE_MARGIN.
+
+    A parcel in scope can lie partly outside the mask, and the OS tool checks all
+    of its outline, so the parcels are added to the mask. Only those not wholly
+    inside it need adding.
+    """
+    in_scope = parcels.geometry[(scope["scope"] == IN_SCOPE).to_numpy()]
+    parts = []
+    if args.mask_geom is not None:
+        parts.append(args.mask_geom.buffer(REFERENCE_MARGIN))
+        in_scope = in_scope[(scope.loc[in_scope.index, "mask_frac"] < 1).to_numpy()]
+    parts.extend(in_scope.buffer(REFERENCE_MARGIN, quad_segs=2))
+    extent = shapely.union_all(parts)
+    if extent.is_empty:
+        raise ValueError("No parcels are in scope, so none can be scored.")
+    # fewer vertices make the spatial filter faster; the margin absorbs the change
+    extent = extent.simplify(REFERENCE_MARGIN / 10)
+    return gpd.GeoSeries([extent], crs=parcels.crs)
+
+
+def load_references(args, parcels, scope):
     """The reference layers from --os-dir (and the hard features and woodland),
-    or None without --os-dir."""
+    read within reference_extent, or None without --os-dir."""
     args.woodland_paths = []
     if args.os_dir is None:
         if args.hard_features or args.woodland:
@@ -1060,10 +1101,7 @@ def load_references(args, parcels):
         raise FileNotFoundError(f"Not in {args.os_dir}: {', '.join(missing)}")
     args.woodland_paths = args.woodland or []
 
-    margin = 2 * args.buffer_dist
-    extent = gpd.GeoSeries(
-        [shapely.box(*parcels.total_bounds).buffer(margin)], crs=parcels.crs
-    )
+    extent = reference_extent(parcels, scope, args)
 
     def read_all(paths):
         if not paths:
@@ -1148,8 +1186,9 @@ def main(args):
             raise ValueError(f"{args.prediction_mask} contains no features.")
         args.mask_geom = mask.to_crs(crs).union_all()
 
-    refs = load_references(args, parcels)
-    scored, pieces, os_tool_lines = score_parcels(parcels, lines, args, refs)
+    scope = parcel_scope(parcels, args)
+    refs = load_references(args, parcels, scope)
+    scored, pieces, os_tool_lines = score_parcels(parcels, scope, lines, args, refs)
     summary = summarise(scored, args)
     scored = scored[output_columns(scored, parcels.columns, args, refs is not None)]
     if summary["in_scope"] == 0:
@@ -1168,9 +1207,13 @@ def main(args):
     if pieces is not None:
         pieces.set_crs(crs).to_file(out_gpkg, layer="review_lines", driver="GPKG")
     if os_tool_lines is not None:
-        os_tool_lines.set_crs(crs).to_file(
-            out_gpkg, layer="os_tool_lines", driver="GPKG"
-        )
+        os_tool_lines = os_tool_lines.set_crs(crs)
+        for step, layer in OS_TOOL_LAYERS.items():
+            part = os_tool_lines[os_tool_lines["step"] == step].drop(columns="step")
+            if step == OS_STEP2:
+                # a parcel edge, not an OS line, so there is no OS type
+                part = part.drop(columns="os_description")
+            part.to_file(out_gpkg, layer=layer, driver="GPKG")
 
     logging.info(
         f"{summary['in_scope']} of {summary['parcels_total']} parcels scored "
